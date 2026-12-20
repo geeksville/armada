@@ -1,0 +1,225 @@
+From 0f588d507e51db10f1940f0c52a96d8ada4c6e02 Mon Sep 17 00:00:00 2001
+From: Kevin Hester <kevinh@geeksville.com>
+Date: Sat, 19 Dec 2026 15:33:36 -0800
+Subject: [PATCH] steamcompmgr: coalesce external overlay repaints with content
+ frames
+
+External overlays (mangoapp) repaint continuously as stats arrive. On
+non-VRR or async-flip-disabled displays, every external-overlay commit
+flagged hasRepaintNonBasePlane and scheduled a standalone DRM atomic
+commit on its own vblank, interleaving with content flips (+7 to +14
+extra flips/s at 69-87 FPS) and inflating stats.pipe fps.
+
+Defer external-overlay-only repaints to the next content frame while
+content is active at or above external_overlay_coalesce_min_fps
+(default 30; 0 disables), while still flushing promptly when content is
+slow, paused, or stalled. Interactive Steam overlays, notifications,
+and show/hide opacity changes remain immediate.
+---
+ src/Utils/OverlayCoalesce.h     | 21 +++++++++++++
+ src/steamcompmgr.cpp            | 23 +++++++++++----
+ tests/meson.build               |  3 +-
+ tests/test_overlay_coalesce.cpp | 52 +++++++++++++++++++++++++++++++++
+ 4 files changed, 93 insertions(+), 6 deletions(-)
+ create mode 100644 src/Utils/OverlayCoalesce.h
+ create mode 100644 tests/test_overlay_coalesce.cpp
+
+diff --git a/src/Utils/OverlayCoalesce.h b/src/Utils/OverlayCoalesce.h
+new file mode 100644
+index 0000000..f87b72f
+--- /dev/null
++++ b/src/Utils/OverlayCoalesce.h
+@@ -0,0 +1,21 @@
++#pragma once
++
++#include <cstdint>
++
++namespace gamescope
++{
++    inline bool ShouldFlushExternalOverlay(
++        uint64_t ulNowNs,
++        uint64_t ulLastContentPaintNs,
++        int nCoalesceMinFPS,
++        uint64_t ulRefreshCycleNs = 0 )
++    {
++        if ( nCoalesceMinFPS <= 0 || ulLastContentPaintNs == 0 || ulNowNs < ulLastContentPaintNs )
++            return true;
++
++        // Half a refresh cycle of grace keeps a 30.0 FPS capped game from oscillating across the boundary on vblank jitter.
++        const uint64_t ulThresholdNs = ( 1'000'000'000ul / uint64_t( nCoalesceMinFPS ) ) + ( ulRefreshCycleNs / 2 );
++        return ( ulNowNs - ulLastContentPaintNs ) >= ulThresholdNs;
++    }
++}
++
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index 7ba5651..df0a276 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -107,6 +107,7 @@
+ #include "Utils/Process.h"
+ #include "Utils/PresentTiming.h"
+ #include "Utils/CommitQueue.h"
++#include "Utils/OverlayCoalesce.h"
+ 
+ #include "wlr_begin.hpp"
+ #include "wlr/types/wlr_pointer_constraints_v1.h"
+@@ -312,6 +313,7 @@ gamescope::ConVar<int> cv_adaptive_sync_overlay_cycles( "adaptive_sync_overlay_c
+ gamescope::ConVar<bool> cv_adaptive_sync_uncapped( "adaptive_sync_uncapped", true, "Whether or not to allow mailbox/immediate clients to run uncapped with adaptive sync by deferring paints until the display can take a new flip." );
+ gamescope::ConVar<int> cv_adaptive_sync_cursor_min_fps( "adaptive_sync_cursor_min_fps", 30, "Content frame rate at or above which cursor repaints coalesce with content frames when adaptive sync is on. 0 = repaint the cursor immediately." );
+ gamescope::ConVar<bool> cv_adaptive_sync_idle_hold( "adaptive_sync_idle_hold", true, "Hold the display at its refresh rate while the Steam UI is focused with adaptive sync." );
++gamescope::ConVar<int> cv_external_overlay_coalesce_min_fps( "external_overlay_coalesce_min_fps", 30, "Content frame rate above which external overlay (mangoapp) repaints coalesce with content frames. 0 = repaint immediately." );
+ 
+ gamescope::ConVar<bool> cv_upscale_preemptive( "upscale_preemptive", true, "Allow pre-emptive upscaling" );
+ gamescope::ConVar<bool> cv_upscale_preemptive_debug_force_sync( "upscale_preemptive_debug_force_sync", false, "Force synchronize pre-emptive upscaling" );
+@@ -1211,6 +1213,7 @@ uint32_t		lastPublishedInputCounter;
+ 
+ std::atomic<bool> hasRepaint = false;
+ bool			hasRepaintNonBasePlane = false;
++bool			hasRepaintExternalOverlay = false;
+ std::atomic<bool> hasCursorRepaint = false;
+ 
+ bool			g_bUpdateForwardedVROverlays = false;
+@@ -8312,7 +8315,7 @@ static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_
+ 		if ( ( w == pFocus->externalOverlayWindow && w->opacity != TRANSLUCENT ) &&
+ 		     ( GetBackend()->GetCurrentConnector() && !GetBackend()->GetCurrentConnector()->IsVRRActive() ) )
+ 		{
+-			hasRepaintNonBasePlane = true;
++			hasRepaintExternalOverlay = true;
+ 		}
+ 
+ 		// If this is the main plane, repaint
+@@ -11089,7 +11092,7 @@ steamcompmgr_main(int argc, char **argv)
+ 		static int nIgnoredOverlayRepaints = 0;
+ 		static uint64_t s_ulLastContentPaintTime = 0;
+ 
+-		if ( !hasRepaintNonBasePlane )
++		if ( !hasRepaintNonBasePlane && !hasRepaintExternalOverlay )
+ 			nIgnoredOverlayRepaints = 0;
+ 
+ 		if ( cv_adaptive_sync_ignore_overlay )
+@@ -11189,7 +11192,12 @@ steamcompmgr_main(int argc, char **argv)
+ 				{
+ 					case FlipType::Normal:
+ 					{
+-						bShouldPaint = vblank && ( hasRepaint || hasRepaintNonBasePlane || hasCursorRepaint || bForceSyncFlip );
++						const bool bFlushExternalOverlay = hasRepaintExternalOverlay &&
++							gamescope::ShouldFlushExternalOverlay(
++								get_time_in_nanos(), s_ulLastContentPaintTime,
++								cv_external_overlay_coalesce_min_fps,
++								g_SteamCompMgrAppRefreshCycle );
++						bShouldPaint = vblank && ( hasRepaint || hasRepaintNonBasePlane || bFlushExternalOverlay || hasCursorRepaint || bForceSyncFlip );
+ 						break;
+ 					}
+ 
+@@ -11197,7 +11205,11 @@ steamcompmgr_main(int argc, char **argv)
+ 					{
+ 						bShouldPaint = hasRepaint || hasCursorRepaint;
+ 
+-						if ( vblank && !bShouldPaint && hasRepaintNonBasePlane )
++						if ( vblank && !bShouldPaint && ( hasRepaintNonBasePlane ||
++						     ( hasRepaintExternalOverlay && gamescope::ShouldFlushExternalOverlay(
++							     get_time_in_nanos(), s_ulLastContentPaintTime,
++							     cv_external_overlay_coalesce_min_fps,
++							     g_SteamCompMgrAppRefreshCycle ) ) ) )
+ 							nIgnoredOverlayRepaints++;
+ 
+ 						break;
+@@ -11223,7 +11235,7 @@ steamcompmgr_main(int argc, char **argv)
+ 						     cv_adaptive_sync_idle_hold )
+ 						{
+ 							bShouldPaint = true;
+-							bRepeatFrame = !hasCursorRepaint && !hasRepaintNonBasePlane;
++							bRepeatFrame = !hasCursorRepaint && !hasRepaintNonBasePlane && !hasRepaintExternalOverlay;
+ 						}
+ 
+ 						if ( bIsVBlankFromTimer )
+@@ -11287,6 +11299,7 @@ steamcompmgr_main(int argc, char **argv)
+ 
+ 			hasRepaint = false;
+ 			hasRepaintNonBasePlane = false;
++			hasRepaintExternalOverlay = false;
+ 			hasCursorRepaint = false;
+ 			nIgnoredOverlayRepaints = 0;
+ 
+diff --git a/tests/meson.build b/tests/meson.build
+index 290665d..2e005af 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -9,7 +9,7 @@ unittest_src += 'test_auto_hdr.cpp'
+ 
+ gamescope_tests = executable(
+ 	'gamescope_tests',
+-	unittest_src + ['../src/color_helpers.cpp', 'test_color_helpers.cpp', 'test_convar.cpp', 'test_focus_placement.cpp', 'test_mangoapp_config.cpp', 'test_mangoapp_control.cpp', 'test_mode_list.cpp', 'test_present_timing_schedule.cpp', 'test_process.cpp', 'test_swapchain_wire.cpp', 'test_upscale.cpp', 'test_utils_commit_queue.cpp', 'test_utils_parsers.cpp', 'test_utils_string.cpp', 'test_utils_vblank_schedule.cpp', 'test_vrclient_detect.cpp', 'test_edid.cpp', 'test_display_lookup.cpp', 'test_drm_composition.cpp', 'test_client_format_policy.cpp'] + swapchain_client_src + limiter_client_src + [swapchain_server_header],
++	unittest_src + ['../src/color_helpers.cpp', 'test_color_helpers.cpp', 'test_convar.cpp', 'test_focus_placement.cpp', 'test_mangoapp_config.cpp', 'test_mangoapp_control.cpp', 'test_mode_list.cpp', 'test_overlay_coalesce.cpp', 'test_present_timing_schedule.cpp', 'test_process.cpp', 'test_swapchain_wire.cpp', 'test_upscale.cpp', 'test_utils_commit_queue.cpp', 'test_utils_parsers.cpp', 'test_utils_string.cpp', 'test_utils_vblank_schedule.cpp', 'test_vrclient_detect.cpp', 'test_edid.cpp', 'test_display_lookup.cpp', 'test_drm_composition.cpp', 'test_client_format_policy.cpp'] + swapchain_client_src + limiter_client_src + [swapchain_server_header],
+ 	include_directories: [srcdir, sol2_include],
+ 	dependencies: [catch2_dep, luajit_dep, cap_dep, displayinfo_dep, drm_dep, glm_dep, vulkan_dep, wlroots_dep, dep_wayland, wayland_server],
+ 	cpp_args: gamescope_cpp_args,
+@@ -23,6 +23,7 @@ test('color_helpers', gamescope_tests, args: ['[color_helpers]'])
+ test('focus_placement', gamescope_tests, args: ['[focus_placement]'])
+ test('mangoapp_config', gamescope_tests, args: ['[mangoapp_config]'])
+ test('mangoapp_control', gamescope_tests, args: ['[mangoapp_control]'])
++test('overlay_coalesce', gamescope_tests, args: ['[overlay_coalesce]'])
+ test('mode_list', gamescope_tests, args: ['[mode_list]'])
+ test('present_timing_schedule', gamescope_tests, args: ['[present_timing_schedule]'])
+ test('swapchain_wire', gamescope_tests, args: ['[swapchain_wire]'])
+diff --git a/tests/test_overlay_coalesce.cpp b/tests/test_overlay_coalesce.cpp
+new file mode 100644
+index 0000000..114aa25
+--- /dev/null
++++ b/tests/test_overlay_coalesce.cpp
+@@ -0,0 +1,52 @@
++#include <catch2/catch_test_macros.hpp>
++
++#include "Utils/OverlayCoalesce.h"
++
++using namespace gamescope;
++
++namespace
++{
++constexpr uint64_t kMs = 1'000'000ull;
++constexpr uint64_t kRefresh120 = 8'333'333ull;
++constexpr uint64_t kRefresh60 = 16'666'667ull;
++constexpr uint64_t kLastContent = 10'000'000'000ull;
++}
++
++TEST_CASE("Coalescing disabled always flushes the external overlay immediately", "[overlay_coalesce]")
++{
++	REQUIRE(ShouldFlushExternalOverlay(kLastContent + 1 * kMs, kLastContent, 0, kRefresh120));
++	REQUIRE(ShouldFlushExternalOverlay(kLastContent + 1 * kMs, kLastContent, -1, kRefresh120));
++}
++
++TEST_CASE("No prior content frame always flushes the external overlay", "[overlay_coalesce]")
++{
++	REQUIRE(ShouldFlushExternalOverlay(kLastContent, 0, 30, kRefresh120));
++}
++
++TEST_CASE("Active 60-87 FPS content coalesces external overlay repaints onto content frames", "[overlay_coalesce]")
++{
++	for (uint64_t elapsed : { uint64_t( 4 * kMs ), uint64_t( 8 * kMs ), kRefresh120, uint64_t( 16 * kMs ), kRefresh60, uint64_t( 33'333'333 ) })
++		REQUIRE_FALSE(ShouldFlushExternalOverlay(kLastContent + elapsed, kLastContent, 30, kRefresh120));
++}
++
++TEST_CASE("30.0 FPS capped content tolerates vblank jitter without standalone overlay flushes", "[overlay_coalesce]")
++{
++	// 120 Hz refresh: threshold = 33.333 ms + 4.1667 ms = 37.5 ms.
++	REQUIRE_FALSE(ShouldFlushExternalOverlay(kLastContent + 35 * kMs, kLastContent, 30, kRefresh120));
++	REQUIRE(ShouldFlushExternalOverlay(kLastContent + 38 * kMs, kLastContent, 30, kRefresh120));
++
++	// 60 Hz refresh: threshold = 33.333 ms + 8.3333 ms = 41.667 ms.
++	REQUIRE_FALSE(ShouldFlushExternalOverlay(kLastContent + 40 * kMs, kLastContent, 30, kRefresh60));
++	REQUIRE(ShouldFlushExternalOverlay(kLastContent + 42 * kMs, kLastContent, 30, kRefresh60));
++}
++
++TEST_CASE("Low-FPS, paused and stalled content flushes the external overlay promptly", "[overlay_coalesce]")
++{
++	REQUIRE(ShouldFlushExternalOverlay(kLastContent + 50 * kMs, kLastContent, 30, kRefresh120));  // 20 FPS
++	REQUIRE(ShouldFlushExternalOverlay(kLastContent + 500 * kMs, kLastContent, 30, kRefresh120)); // stalled
++}
++
++TEST_CASE("Clock anomaly does not underflow and flushes safely", "[overlay_coalesce]")
++{
++	REQUIRE(ShouldFlushExternalOverlay(kLastContent - 10 * kMs, kLastContent, 30, kRefresh120));
++}
+-- 
+2.56.1
+
